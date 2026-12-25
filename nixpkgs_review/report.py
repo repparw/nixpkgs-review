@@ -4,6 +4,7 @@ import html
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from .github import DEFAULT_GITHUB_REPO, pr_url
+from .nix import Attr
 from .utils import (
     PackageFilter,
     System,
@@ -26,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from .nix import Attr
 
 # https://github.com/orgs/community/discussions/27190
 MAX_GITHUB_COMMENT_LENGTH = 65536
@@ -185,7 +186,10 @@ def _get_nix_log_args() -> list[str]:
         "--option",
         "substituters",
         " ".join(
-            i for i in substituters.split() if i and i != "https://cache.nixos.org"
+            url
+            for url in substituters.split()
+            if url.partition("?")[0].rstrip("/")
+            not in {"https://cache.nixos.org", "http://cache.nixos.org"}
         ),
     ]
 
@@ -209,26 +213,29 @@ def _create_symlink_for_attr(
         symlink_source.symlink_to(path)
 
 
-def _write_log_for_attr(
-    attr: Attr,
-    system: str,
-    logs: LazyDirectory,
+def _write_log_for_drv(
+    store: str | None,
+    drv_path: Path,
+    destinations: list[Path],
     extra_nix_log_args: list[str],
 ) -> None:
-    with logs.ensure().joinpath(get_log_filename(attr, system)).open("w+") as f:
+    with destinations[0].open("w+") as f:
         subprocess.run(
             [
                 "nix",
                 "--extra-experimental-features",
                 "nix-command",
-                *(["--store", attr.store] if attr.store else []),
+                *(["--store", store] if store else []),
                 "log",
-                f"{attr.drv_path}^*",
+                f"{drv_path}^*",
                 *extra_nix_log_args,
             ],
             stdout=f,
             check=False,
         )
+    for destination in destinations[1:]:
+        if destination != destinations[0]:
+            shutil.copyfile(destinations[0], destination)
 
 
 def write_error_logs(
@@ -240,41 +247,26 @@ def write_error_logs(
     logs = LazyDirectory(get_log_dir(directory))
     results = LazyDirectory(directory.joinpath("results"))
     failed_results = LazyDirectory(directory.joinpath("failed_results"))
+
+    # Several systems may share a derivation, but each needs its own log file.
+    destinations: dict[tuple[str | None, Path], list[Path]] = {}
+    for system, attrs in attrs_per_system.items():
+        for attr in attrs:
+            if attr.blacklisted or attr.drv_path is None:
+                continue
+            _create_symlink_for_attr(attr, system, results, failed_results)
+            path = logs.ensure() / get_log_filename(attr, system)
+            destinations.setdefault((attr.store, attr.drv_path), []).append(path)
+
+    if not destinations:
+        return
     nix_log_args = _get_nix_log_args()
-
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = []
-        for system, attrs in attrs_per_system.items():
-            for attr in attrs:
-                # Broken attrs have no drv_path.
-                if attr.blacklisted or attr.drv_path is None:
-                    continue
-
-                _create_symlink_for_attr(attr, system, results, failed_results)
-                futures.append(
-                    pool.submit(_write_log_for_attr, attr, system, logs, nix_log_args)
-                )
+        futures = [
+            pool.submit(_write_log_for_drv, store, drv, paths, nix_log_args)
+            for (store, drv), paths in destinations.items()
+        ]
         for fut in futures:
-            fut.result()
-
-
-def _verify_build_outputs(
-    attrs_per_system: dict[str, list[Attr]],
-    *,
-    max_workers: int | None = 1,
-) -> None:
-    """Run `nix store verify` for all attrs in parallel.
-
-    Attr.was_build() caches its result, so SystemReport does not run it again.
-    """
-    attrs = [
-        attr
-        for attrs in attrs_per_system.values()
-        for attr in attrs
-        if attr.exists and not attr.broken and not attr.blacklisted
-    ]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for fut in [pool.submit(attr.was_build) for attr in attrs]:
             fut.result()
 
 
@@ -373,7 +365,15 @@ class Report:
             else None
         )
 
-        _verify_build_outputs(attrs_per_system, max_workers=self.max_workers)
+        Attr.verify_builds(
+            (
+                attr
+                for attrs in attrs_per_system.values()
+                for attr in attrs
+                if attr.exists and not attr.broken and not attr.blacklisted
+            ),
+            max_workers=self.max_workers,
+        )
 
         reports: dict[System, SystemReport] = {}
         for system, attrs in attrs_per_system.items():

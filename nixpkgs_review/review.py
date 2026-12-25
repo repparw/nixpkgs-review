@@ -783,6 +783,7 @@ def list_packages(
         "--max-memory-size",
         str(build_config.max_memory_size),
         "--no-instantiate",
+        # checkMeta alone can leave nested metadata unevaluated (e.g. maintainer names).
         *(["--meta"] if check_meta else []),
         *nix_common_flags(build_config),
         "--expr",
